@@ -1,0 +1,154 @@
+name: Deploy Three-Tier Web App on AWS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Terraform action to execute"
+        required: true
+        type: choice
+        default: apply
+        options:
+          - apply
+          - destroy
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-three-tier-terraform
+  cancel-in-progress: false
+
+env:
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'three-tier-app' }}
+  TF_WORKING_DIR: terraform
+
+jobs:
+  deploy:
+    name: Build, Push & Terraform ${{ github.event.inputs.action || 'apply' }}
+    runs-on: ubuntu-latest
+
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION || 'us-east-1' }}
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine action
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "action=${{ inputs.action }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "action=apply" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Ensure ECR repository exists
+        if: steps.meta.outputs.action == 'apply'
+        run: |
+          if ! aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" --region "$AWS_REGION" >/dev/null 2>&1; then
+            echo "Creating ECR repository: $ECR_REPOSITORY"
+            aws ecr create-repository \
+              --repository-name "$ECR_REPOSITORY" \
+              --image-scanning-configuration scanOnPush=true \
+              --region "$AWS_REGION" >/dev/null
+          else
+            echo "ECR repository already exists: $ECR_REPOSITORY"
+          fi
+
+      - name: Log in to Amazon ECR
+        if: steps.meta.outputs.action == 'apply'
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image to Amazon ECR
+        if: steps.meta.outputs.action == 'apply'
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          LATEST_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:latest"
+
+          docker build --platform linux/amd64 -t "$IMAGE_URI" -t "$LATEST_URI" ./app
+          docker push "$IMAGE_URI"
+          docker push "$LATEST_URI"
+
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          echo "Pushed image: $IMAGE_URI"
+
+      - name: Resolve container image URI for Terraform
+        id: tf-vars
+        run: |
+          if [[ "${{ steps.meta.outputs.action }}" == "apply" ]]; then
+            echo "image_uri=${{ steps.build-image.outputs.image_uri }}" >> "$GITHUB_OUTPUT"
+          else
+            # Placeholder satisfies the required variable during destroy without rebuilding
+            echo "image_uri=000000000000.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -input=false
+
+      - name: Terraform Format Check
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      # NOTE: Uncomment the S3 backend block in terraform/provider.tf so state
+      # persists between ephemeral GitHub Actions runs (required for reliable destroy!).
+      - name: Terraform Apply
+        if: steps.meta.outputs.action == 'apply'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          TF_VAR_aws_region: ${{ env.AWS_REGION }}
+          TF_VAR_container_image_uri: ${{ steps.tf-vars.outputs.image_uri }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+        run: |
+          terraform apply -input=false -auto-approve
+          ALB_URL=$(terraform output -raw alb_url)
+          RDS_ENDPOINT=$(terraform output -raw rds_endpoint)
+          {
+            echo "### Deployment Complete"
+            echo "- **ALB URL:** ${ALB_URL}"
+            echo "- **Health Check:** ${ALB_URL}/health"
+            echo "- **RDS Endpoint:** \`${RDS_ENDPOINT}\`"
+            echo "- **Image URI:** \`${TF_VAR_container_image_uri}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Terraform Destroy
+        if: steps.meta.outputs.action == 'destroy'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          TF_VAR_aws_region: ${{ env.AWS_REGION }}
+          TF_VAR_container_image_uri: ${{ steps.tf-vars.outputs.image_uri }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+        run: terraform destroy -input=false -auto-approve

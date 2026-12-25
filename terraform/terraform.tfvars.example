@@ -1,0 +1,18 @@
+# Copy this file to `terraform.tfvars` (which is gitignored) and fill in real values.
+# NEVER commit `terraform.tfvars` or real passwords to Git!
+
+aws_region           = "us-east-1"
+project_name         = "three-tier-app"
+environment          = "dev"
+vpc_cidr             = "10.0.0.0/16"
+container_image_uri  = "123456789012.dkr.ecr.us-east-1.amazonaws.com/three-tier-app:latest"
+ec2_instance_type    = "t3.micro"
+asg_min_size         = 1
+asg_desired_capacity = 2
+asg_max_size         = 3
+db_name              = "appdb"
+db_username          = "appadmin"
+db_password          = "CHANGE_ME_StrongPass123"
+db_instance_class    = "db.t3.micro"
+db_engine_version    = "16"
+db_allocated_storage = 20

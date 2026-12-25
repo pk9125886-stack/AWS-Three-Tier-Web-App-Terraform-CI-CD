@@ -1,0 +1,11 @@
+# Avoid sending unnecessary files into the Docker build context
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+.venv/
+venv/
+.git/
+.gitignore
+README.md
+Dockerfile
